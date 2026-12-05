@@ -27,5 +27,4 @@ void normalize_minmax(std::vector<double>& x);
 
 // Repairs one window of w samples using only that window.
 // Reads the ORIGINAL values/mask, returns a new array.
-std::vector<double> repair_window(const double* v, const std::uint8_t* mask,
-                                  std::size_t w);
+std::vector<double> repair_window(const double* v, const std::uint8_t* mask,std::size_t w);
