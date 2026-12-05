@@ -127,6 +127,18 @@ bool reap(pid_t pid, const char* name) {
     return false;
 }
 
+// Writes one row in the output.txt format. TEMPORARY use in step 6: main calls
+// it with stderr; step 7 calls it with the temporary output file instead.
+void write_row(std::FILE* out, const RowResultMsg& rr) {
+    std::fprintf(out, "ROW %llu %zu\n", static_cast<unsigned long long>(rr.sequence),
+                 rr.chunks.size());
+    for (std::size_t id = 0; id < rr.chunks.size(); ++id) {
+        std::fprintf(out, "CHUNK %zu", id);
+        for (double v : rr.chunks[id]) std::fprintf(out, " %.6f", v);
+        std::fputc('\n', out);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -208,6 +220,19 @@ int main(int argc, char* argv[]) {
                 got_done = true;
             }
         } 
+        else if (type == MsgType::RowResult) {
+            RowResultMsg rr;
+            bool good = decode_row_result(payload, rr) && rr.sequence == rows_received;
+            for (const auto& c : rr.chunks)
+                if (c.size() != cfg.window) good = false;  // every chunk has exactly W values
+            if (!good) {
+                std::cerr << "error: invalid RowResult for row " << rows_received << "\n";
+                ok = false;
+            } else {
+                if (std::getenv("OS_P2_DUMP")) write_row(stderr, rr);  // TEMPORARY
+                ++rows_received;
+            }
+        }
         else if (type == MsgType::Error) {
             ErrorMsg em;
             if (decode_error(payload, em)){
