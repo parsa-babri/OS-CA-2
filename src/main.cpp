@@ -207,11 +207,22 @@ int main(int argc, char* argv[]) {
             } else {
                 got_done = true;
             }
-        } else {
+        } 
+        else if (type == MsgType::Error) {
+            ErrorMsg em;
+            if (decode_error(payload, em)){
+                std::cerr << "error: pipeline aborted (code " << em.code << "): "
+                          << em.text << "\n";
+            }
+            else{
+                std::cerr << "error: malformed Error message\n";
+            }
+            ok = false;
+        } 
+        else {
             // RowResult / Error handling arrives in later steps.
             std::cerr << "error: unexpected message type "
                       << static_cast<unsigned>(type) << "\n";
-            ok = false;
         }
     }
     if (ok && rows_declared != rows_received) {
