@@ -224,7 +224,7 @@ def compare_output(actual, expected_lines):
     return problems
 
 
-# ---------------------------------------------------------------- test framework
+#  test framework
 
 TESTS = []
 
@@ -698,7 +698,17 @@ def _(ctx):
     rows.append(gen_row(rng, 100000, 0.01, lo=-1e96, hi=1e96))
     return check_success(ctx, to_text(rows), w=1000, c=3)
 
-
+@test(G7, "the provided input.txt (when present next to the Makefile) matches the reference")
+def _(ctx):
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "input.txt")
+    if not os.path.exists(src):
+        return ["SKIP: no input.txt next to the Makefile"]
+    with open(src, "rb") as f:
+        text = f.read()
+    p = []
+    for w, c in [(None, None), (None, 2), (10000, 2), (1000, 4), (100, 3)]:
+        p += ["W=%s C=%s: %s" % (w, c, m) for m in check_success(ctx, text, w=w, c=c)]
+    return p
 # ================================================================ GROUP 8: failures and safe output
 G8 = "G8 failure"
 
