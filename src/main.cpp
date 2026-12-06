@@ -4,8 +4,11 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -13,6 +16,7 @@ namespace {
 
 constexpr std::size_t kDefaultWindow = 44100;
 constexpr unsigned kDefaultWorkers = 4;
+constexpr const char* kOutputName = "output.txt";
 
 struct Config {
     std::string path;
@@ -127,17 +131,85 @@ bool reap(pid_t pid, const char* name) {
     return false;
 }
 
-// Writes one row in the output.txt format. TEMPORARY use in step 6: main calls
-// it with stderr; step 7 calls it with the temporary output file instead.
-void write_row(std::FILE* out, const RowResultMsg& rr) {
-    std::fprintf(out, "ROW %llu %zu\n", static_cast<unsigned long long>(rr.sequence),
-                 rr.chunks.size());
-    for (std::size_t id = 0; id < rr.chunks.size(); ++id) {
-        std::fprintf(out, "CHUNK %zu", id);
-        for (double v : rr.chunks[id]) std::fprintf(out, " %.6f", v);
-        std::fputc('\n', out);
+// ---- safe output -----------------------------------------------------
+// Results go to a temporary file in the current directory (same file system
+// as output.txt, so rename() is atomic). Only commit() publishes it; in every
+// other case the destructor deletes it and an existing output.txt is untouched.
+class TempOutput {
+public:
+    TempOutput() = default;
+    TempOutput(const TempOutput&) = delete;
+    TempOutput& operator=(const TempOutput&) = delete;
+    ~TempOutput() { discard(); }
+
+    bool open() {
+        char tmpl[] = "output.txt.tmp.XXXXXX";
+        int fd = ::mkstemp(tmpl);  // unique name, created with O_EXCL, mode 0600
+        if (fd < 0) {
+            std::cerr << "error: cannot create temporary output file: "
+                      << std::strerror(errno) << "\n";
+            return false;
+        }
+        name_ = tmpl;
+        file_ = ::fdopen(fd, "w");
+        if (!file_) {
+            std::cerr << "error: fdopen failed: " << std::strerror(errno) << "\n";
+            ::close(fd);
+            discard();
+            return false;
+        }
+        return true;
     }
-}
+
+    // One ROW record followed by its CHUNK records, "%.6f" for every value.
+    bool write_row(const RowResultMsg& rr) {
+        std::fprintf(file_, "ROW %llu %zu\n", static_cast<unsigned long long>(rr.sequence),
+                     rr.chunks.size());
+        for (std::size_t id = 0; id < rr.chunks.size(); ++id) {
+            std::fprintf(file_, "CHUNK %zu", id);
+            for (double v : rr.chunks[id]) std::fprintf(file_, " %.6f", v);
+            std::fputc('\n', file_);
+        }
+        return !std::ferror(file_);
+    }
+
+    // Flush -> fsync -> close -> rename. Any failure removes the temp file.
+    bool commit(const char* final_name) {
+        bool ok = std::fflush(file_) == 0;
+        if (ok) ok = ::fsync(::fileno(file_)) == 0;
+        if (ok) ok = ::fchmod(::fileno(file_), 0644) == 0;  // mkstemp made it 0600
+        if (std::fclose(file_) != 0) ok = false;           // the buffer may fail here
+        file_ = nullptr;
+        if (!ok) {
+            std::cerr << "error: cannot write the output file: " << std::strerror(errno) << "\n";
+            discard();
+            return false;
+        }
+        if (::rename(name_.c_str(), final_name) != 0) {
+            std::cerr << "error: cannot replace " << final_name << ": "
+                      << std::strerror(errno) << "\n";
+            discard();
+            return false;
+        }
+        name_.clear();  // published: nothing left to delete
+        return true;
+    }
+
+    void discard() {
+        if (file_) {
+            std::fclose(file_);
+            file_ = nullptr;
+        }
+        if (!name_.empty()) {
+            ::unlink(name_.c_str());
+            name_.clear();
+        }
+    }
+
+private:
+    std::FILE* file_ = nullptr;
+    std::string name_;
+};
 
 }  // namespace
 
@@ -193,15 +265,20 @@ int main(int argc, char* argv[]) {
     int result_r = fds[kS3M][0];
     close_all_except(fds, path_w, result_r);
 
-    // (Step 7: the temporary output file will be opened here, after the forks,
-    //  so that its descriptor is not inherited by the Stages.)
+    // 4) The temporary output file is opened only NOW, after the last fork, so
+    //    that its descriptor is never inherited by a Stage (or a worker).
+    TempOutput out;
+    bool ok = out.open();
 
-    // 4) Send the path, then close the write end so Stage1 can see EOF.
-    bool ok = send_message(path_w, MsgType::Path, encode_path(cfg.path));
-    if (!ok) std::perror("send path");
+    // 5) Send the path, then close the write end so Stage1 can see EOF.
+    //    (If the file could not be created, Stage1 sees EOF without a path and fails.)
+    if (ok) {
+        ok = send_message(path_w, MsgType::Path, encode_path(cfg.path));
+        if (!ok) std::perror("send path");
+    }
     ::close(path_w);
 
-    // 5) Read results until a valid Done.
+    // 6) Read results until a valid Done.
     std::uint64_t rows_received = 0, rows_declared = 0;
     bool got_done = false;
     while (ok && !got_done) {
@@ -212,15 +289,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: result channel ended without a valid Done (status "
                       << static_cast<int>(st) << ")\n";
             ok = false;
-        } else if (type == MsgType::Done) {
-            if (!decode_done(payload, rows_declared)) {
-                std::cerr << "error: malformed Done message\n";
-                ok = false;
-            } else {
-                got_done = true;
-            }
-        } 
-        else if (type == MsgType::RowResult) {
+        } else if (type == MsgType::RowResult) {
             RowResultMsg rr;
             bool good = decode_row_result(payload, rr) && rr.sequence == rows_received;
             for (const auto& c : rr.chunks)
@@ -228,26 +297,32 @@ int main(int argc, char* argv[]) {
             if (!good) {
                 std::cerr << "error: invalid RowResult for row " << rows_received << "\n";
                 ok = false;
+            } else if (!out.write_row(rr)) {
+                std::cerr << "error: cannot write the output file: "
+                          << std::strerror(errno) << "\n";
+                ok = false;
             } else {
-                if (std::getenv("OS_P2_DUMP")) write_row(stderr, rr);  // TEMPORARY
                 ++rows_received;
             }
-        }
-        else if (type == MsgType::Error) {
+        } else if (type == MsgType::Done) {
+            if (!decode_done(payload, rows_declared)) {
+                std::cerr << "error: malformed Done message\n";
+                ok = false;
+            } else {
+                got_done = true;
+            }
+        } else if (type == MsgType::Error) {
             ErrorMsg em;
-            if (decode_error(payload, em)){
+            if (decode_error(payload, em))
                 std::cerr << "error: pipeline aborted (code " << em.code << "): "
                           << em.text << "\n";
-            }
-            else{
+            else
                 std::cerr << "error: malformed Error message\n";
-            }
             ok = false;
-        } 
-        else {
-            // RowResult / Error handling arrives in later steps.
+        } else {
             std::cerr << "error: unexpected message type "
                       << static_cast<unsigned>(type) << "\n";
+            ok = false;
         }
     }
     if (ok && rows_declared != rows_received) {
@@ -268,15 +343,17 @@ int main(int argc, char* argv[]) {
     // blocked in write() gets EPIPE instead of waiting for us forever.
     ::close(result_r);
 
-    // 6) Collect every child, even after an error (no zombies).
+    // 7) Collect every child, even after an error (no zombies).
     bool r1 = reap(pid1, "stage1");
     bool r2 = reap(pid2, "stage2");
     bool r3 = reap(pid3, "stage3");
 
+    // 8) Success needs ALL of: valid Done + matching count + clean EOF (ok) and
+    //    exit status 0 from every Stage. Only then is the file published.
     if (!(ok && r1 && r2 && r3)) {
-        // (Step 7: unlink the temporary file here; never touch output.txt.)
+        out.discard();  // delete the temporary file; output.txt stays as it was
         return 1;
     }
-    std::cerr << "[main] skeleton run OK\n";
+    if (!out.commit(kOutputName)) return 1;
     return 0;
 }
